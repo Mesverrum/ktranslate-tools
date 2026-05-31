@@ -1,44 +1,52 @@
-# Compose overlay that adds the ktranslate-tools admin sidecar to a running
-# KtransToGrafana stack (multicontainer_example branch layout).
+# Compose overlay that adds the ktranslate-tools admin sidecar (pull mode)
+# to a running KtransToGrafana stack (multicontainer_example branch layout).
 #
-# Run from the KtransToGrafana checkout. Adjust the host paths in the volumes
-# section if ktranslate-tools lives somewhere other than ../ktranslate-tools.
+# In pull mode the sidecar exposes nothing inbound — it polls a git repo for
+# groups/*.env, reconciles them into the local KtransToGrafana checkout,
+# re-runs scripts/generate-groups.sh, and signals affected pollers. Admins
+# author changes via a Grafana Business Forms dashboard that commits to the
+# same git repo (see grafana/dashboards/ in this repo).
+#
+# Run from the KtransToGrafana checkout. Adjust the host paths if
+# ktranslate-tools lives somewhere other than the sibling layout
+# /home/mnetterfield/git/ktranslate-tools.
 #
 #   docker compose \
 #     -f compose-base.yaml \
 #     -f compose-groups.generated.yaml \
-#     -f ../ktranslate-tools/examples/compose.yaml \
+#     -f /home/mnetterfield/git/ktranslate-tools/examples/compose.yaml \
 #     up -d ktranslate-admin
 #
-# Then point Grafana's Infinity datasource at http://<docker-host>:8000/api/.
+# Required environment (set in your shell, in .env, or directly here):
+#   GIT_REPO_URL       https://github.com/<owner>/<config-repo>.git
+#   GIT_BRANCH         main           (or whichever branch holds the truth)
+#   GIT_TOKEN          ghp_xxx...     (PAT with read access to the repo)
+#   GIT_POLL_INTERVAL  60             (seconds; default 60)
 
 services:
   ktranslate-admin:
-    # Build the image from the local source for now (no published image yet).
-    # Switch to ghcr.io/mesverrum/ktranslate-tools-admin:latest once releases ship.
     build:
       context: ../ktranslate-tools/admin-sidecar
     restart: always
-    ports:
-      - "8000:8000"
+    # No published ports — the sidecar only listens on 8000 for /healthz
+    # and /status. Reach it from inside the docker network if needed; do
+    # not publish to the host.
+    expose:
+      - "8000"
     volumes:
-      # Bind-mount the KtransToGrafana checkout as /workspace inside the
-      # sidecar. The sidecar reads/writes groups/*.env, calls
-      # scripts/generate-groups.sh, and reads compose-base.yaml +
-      # compose-groups.generated.yaml from this mount.
       - type: bind
         source: .
         target: /workspace
-      # docker.sock so the sidecar can `docker compose kill -s USR2 <service>`
-      # on the matching poller container after a config write. SIGUSR2 is
-      # ktranslate's reload signal; SIGHUP would terminate the container.
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       - WORKSPACE=/workspace
-      # The sidecar forwards this to scripts/generate-groups.sh as REPO_PATH,
-      # so the bind-mount sources baked into compose-groups.generated.yaml
-      # use the docker host's filesystem path (where the poller containers
-      # will look for their configs), not /workspace (which only exists
-      # inside the sidecar). ${PWD} resolves to whatever directory you run
-      # `docker compose up` from — typically your KtransToGrafana checkout.
+      - GIT_CACHE_DIR=/git-cache
+      # Forwarded to scripts/generate-groups.sh as REPO_PATH so the
+      # bind-mount paths baked into compose-groups.generated.yaml resolve
+      # on the host, not at /workspace.
       - KTRANS_HOST_PATH=${PWD}
+      # --- Reconciler config ---
+      - GIT_REPO_URL=${GIT_REPO_URL}
+      - GIT_BRANCH=${GIT_BRANCH:-main}
+      - GIT_TOKEN=${GIT_TOKEN:-}
+      - GIT_POLL_INTERVAL=${GIT_POLL_INTERVAL:-60}

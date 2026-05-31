@@ -1,103 +1,160 @@
 # ktranslate-tools
 
 Operational tooling for [ktranslate](https://github.com/kentik/ktranslate/)
-deployments — starting with a small admin sidecar and Grafana dashboards that
-give SolarWinds/Zabbix-shaped admins a point-and-click interface for managing
-SNMP polling groups, credentials, and device lists. No CLI or kubectl required.
+deployments. Lets SolarWinds/Zabbix-shaped admins manage SNMP polling
+groups, credentials, and devices via a Grafana point-and-click workflow,
+with a small reconciler sidecar applying changes on the ktranslate host —
+**no inbound ports required**.
 
-Designed to plug into the multi-credential-group deployment pattern from
+Designed to plug into the multi-credential-group layout from
 [KtransToGrafana](https://github.com/Mesverrum/KtransToGrafana)'s
 `multicontainer_example` branch, but the sidecar is reusable anywhere that
 file layout is followed.
 
 ## Status
 
-Pre-release; **thin vertical slice only**. The sidecar exposes:
-
-- `GET  /api/groups` — list of credential groups parsed from `groups/*.env`
-- `GET  /api/groups/{name}` — full detail for one group
-- `PUT  /api/groups/{name}` — update one or more fields, regenerate configs, SIGUSR2 the matching poller (ktranslate's reload signal — SIGHUP terminates the process)
-
-Grafana dashboards (Infinity-driven list + Volkov Labs Business Forms edit
-page) are the next step. Once the backend round-trip is verified against a
-running stack, the dashboards become a small JSON commit.
+Pre-release. The pull-mode reconciler (this branch) replaces an earlier
+push-mode design where the sidecar exposed REST endpoints for write —
+that direction got rejected because it required inbound traffic to the
+ktranslate host. The pull model trades a couple seconds of latency for
+zero firewall surface area.
 
 ## Architecture
 
 ```
-┌──────────────────────────┐         ┌─────────────────────────────┐
-│   Grafana                │  HTTP   │  ktranslate-tools admin     │
-│   - Infinity DS (list)   ├────────►│  - FastAPI (Python)         │
-│   - Business Forms (edit)│         │  - /api/groups, /devices    │
-└──────────────────────────┘         │  - shells out to existing   │
-                                     │    generate-groups.sh +     │
-                                     │    docker compose kill USR2 │
-                                     └────────────┬────────────────┘
-                                                  │
-                          bind-mounts groups/, state/, scripts/,
-                          compose-base.yaml, compose-groups.generated.yaml
-                                                  │
-                                                  ▼
-                                     ┌─────────────────────────────┐
-                                     │   KtransToGrafana checkout  │
-                                     │   (the multicontainer_      │
-                                     │   example branch layout)    │
-                                     └─────────────────────────────┘
+Admin (browser)
+  │
+  ▼
+Grafana
+  │  Business Forms Panel POSTs YAML via Grafana datasource proxy
+  ▼
+GitHub contents API   ←──  (commits the change directly to main)
+  │
+  │  PUT /repos/<owner>/<config-repo>/contents/groups/<name>.env
+  ▼
+ktranslate-config repo  ←──  source of truth for groups/*.env
+  │
+  │  git fetch + reset (every GIT_POLL_INTERVAL seconds)
+  ▼
+ktranslate-tools admin sidecar
+  │  diff against /workspace/groups/*.env → copy changed files
+  │  shell out to scripts/generate-groups.sh
+  │  docker compose kill -s USR2 ktranslate_snmp_<group>
+  ▼
+ktranslate poller(s)
+  │  re-read snmp.yaml (which @-includes state/devices-<group>.yaml)
+  ▼
+new config applied — no container restart
 ```
 
-The sidecar is a typed wrapper around the existing `scripts/generate-groups.sh`
-and `scripts/run-discovery.sh`. It never reinvents the generator — it shells
-out — which keeps a single source of truth for the file format.
+Key properties:
 
-## Quickstart
+- **No inbound on the ktranslate host.** The sidecar only initiates connections (to git, to its own docker.sock for SIGUSR2). Grafana also only initiates (to GitHub). The ktranslate host accepts nothing from the outside for admin purposes.
+- **Git is the source of truth.** `git log` is the audit, `git revert` is the undo, branches are how you stage changes for review.
+- **One auth token per direction.** A GitHub PAT lives in a Grafana datasource (server-side, never exposed to the browser); a separate PAT lives in the sidecar's env (or the same one if it has both read and write). Both can be scoped to a single repo.
+- **Polling latency is the only price.** Default 60s — change in Grafana, wait ≤60s, applied. Tunable via `GIT_POLL_INTERVAL`.
 
-Assumes you have a KtransToGrafana checkout on the `multicontainer_example`
-branch and the stack is running.
+## Repository layout
+
+```
+ktranslate-tools/
+├── admin-sidecar/          # the pull-mode reconciler container
+│   ├── Dockerfile
+│   ├── requirements.txt
+│   └── app/
+│       ├── main.py         # FastAPI app — /healthz, /status, runs the poll loop
+│       ├── git_sync.py     # fetch → diff → copy → regenerate → signal
+│       ├── operations.py   # shells out to KtransToGrafana scripts + SIGUSR2
+│       └── env_parser.py   # read/write groups/*.env preserving comments
+├── grafana/                # dashboards (in progress)
+│   └── dashboards/
+└── examples/
+    └── compose.yaml        # overlay to drop the sidecar into a KtransToGrafana stack
+```
+
+## Quickstart (pull-mode)
+
+Assumes you have:
+
+- A KtransToGrafana checkout on the `multicontainer_example` branch with the
+  stack running (`make up` happy).
+- A **separate** git repo (e.g. `ktranslate-config`) that will hold the
+  canonical `groups/*.env` — initially seed it by copying your local
+  `groups/*.env` into the repo's root, then push.
+- A GitHub PAT with read access to that repo (the `contents:read` scope is
+  enough for the sidecar; the Grafana form path needs `contents:write`).
+
+Run the sidecar from your KtransToGrafana checkout:
 
 ```bash
-# In your KtransToGrafana checkout
+# Export the reconciler env (or put these in .env)
+export GIT_REPO_URL=https://github.com/<owner>/ktranslate-config.git
+export GIT_BRANCH=main
+export GIT_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx
+export GIT_POLL_INTERVAL=60
+
+# Bring up the sidecar alongside the rest of the stack
 docker compose \
   -f compose-base.yaml \
   -f compose-groups.generated.yaml \
-  -f /path/to/ktranslate-tools/examples/compose.yaml \
-  up -d ktranslate-admin
+  -f /home/mnetterfield/git/ktranslate-tools/examples/compose.yaml \
+  up -d --build ktranslate-admin
 
-# Verify
-curl http://localhost:8000/api/groups | jq
-curl http://localhost:8000/api/groups/cisco | jq
+# Watch it reconcile
+docker compose ... logs -f ktranslate-admin
+```
 
-# Edit a field
-curl -X PUT http://localhost:8000/api/groups/cisco \
-  -H 'content-type: application/json' \
-  -d '{"poll_interval_sec": 120}'
+A successful first reconcile prints something like:
 
-# Side-effects you should see:
-#   - groups/cisco.env updated in place (POLL_INTERVAL_SEC=120)
-#   - scripts/generate-groups.sh re-runs (config/poller-cisco.yaml regenerated)
-#   - docker compose kill -s USR2 ktranslate_snmp_cisco fires (ktranslate's reload signal)
+```
+ktranslate-admin: reconciler starting: repo=https://github.com/... branch=main interval=60s
+ktranslate-admin.git: cloning https://github.com/... into /git-cache
+ktranslate-admin.git: copied cisco.env (new)
+ktranslate-admin.git: sync: applying changes to ['cisco']
+ktranslate-admin.ops: running /workspace/scripts/generate-groups.sh
+ktranslate-admin.ops: sent SIGUSR2 to ktranslate_snmp_cisco
+```
+
+Subsequent polls with no remote changes are quiet — only diffs log.
+
+Ops visibility (read-only):
+
+```bash
+# From the docker host or another container in the same network
+curl http://ktranstografana-ktranslate-admin-1:8000/status | jq
 ```
 
 ## What's coming next
 
-- `POST /api/groups` / `DELETE /api/groups/{name}` — full group lifecycle
-- `GET /api/groups/{name}/devices` etc. — device-level CRUD
-- `POST /api/groups/{name}/discover` — trigger a discovery run on demand
-- `POST /api/groups/{name}/test` — snmpwalk-based credential validation (the
-  high-value bit for SolarWinds-comfortable users)
-- `GET /api/groups/{name}/status` — last-discovery time, device count, last-poll, error counts
-- Grafana dashboards consuming the above
-- Auth (basic auth → OAuth via Grafana later)
+- **Grafana dashboards** (the missing half of this branch) — a Business
+  Forms panel that POSTs to the GitHub contents API, prefilled from the
+  current repo state. That's the "Solarwinds-shaped" admin UX.
+- **Group deletion** — the sidecar copies new/changed files but doesn't
+  yet remove groups when they vanish from git. Needs a `docker compose
+  down ktranslate_snmp_<group>` step in addition to the file delete.
+- **Pre-apply validation** — run `generate-groups.sh` against a temp dir
+  first; only promote to the live workspace if it succeeds. Today a bad
+  commit makes the sidecar log loudly and leave the local files in a
+  half-applied state.
 
-## Why this exists
+## Why pull mode
 
 ktranslate is a great polling engine, but day-to-day operations (adding a
 new credential group, rotating a community string, removing a decommissioned
 device) currently require editing files on disk and running shell scripts.
 That's fine for SREs but it's a non-starter for network operations teams
 coming from SolarWinds, Zabbix, or PRTG, where everything is point-and-click.
-This repo closes that gap without reinventing the polling engine.
+
+The original design solved this with an inbound REST API plus Grafana
+Business Forms. That design works, but exposing an admin port on the
+ktranslate host is the kind of thing that fails a security review.
+
+Pull mode inverts the flow: Grafana writes to git, git is polled by the
+sidecar, the sidecar applies. The host listens for nothing admin-related.
+You trade some seconds of latency for "no firewall ask, no token sitting
+on a public endpoint."
 
 For shops that already use NetBox as their network source of truth,
-KtransToGrafana's `multicontainer_netbox` branch is probably a better fit —
-NetBox already provides a polished CRUD UI for devices. This tooling is
-aimed at the shops that don't (yet) run NetBox.
+KtransToGrafana's `multicontainer_netbox` branch is probably a better
+starting point — NetBox already provides a polished CRUD UI for devices.
+This tooling is aimed at the shops that don't (yet) run NetBox.
