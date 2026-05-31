@@ -34,7 +34,15 @@ mkdir -p "${CONFIG_DIR}" "${STATE_DIR}"
 # Only the placeholders listed here get substituted. Everything else
 # (notably docker compose's own ${OTEL_SERVICE_NAME}, ${NF_SOURCE}, ${GC_*})
 # stays literal so docker compose can resolve it from .env at runtime.
-SUBST_VARS='$GROUP $METALISTEN_PORT $TRAP_PORT $TRAP_COMMUNITY $DISCOVERY_THREADS $POLL_INTERVAL_SEC $TARGETS_YAML $DEFAULT_COMMUNITIES_YAML $DEFAULT_V3_YAML $REPO_PATH'
+#
+# The credential reference strings (${CISCO_SNMP_V3_AUTH_PASS}, etc.) are
+# also intentionally absent from this list — the generator builds them as
+# literal substrings inside DEFAULT_V3_YAML / DEFAULT_COMMUNITIES_YAML /
+# TRAP_COMMUNITY_REF / CRED_ENV_PASSTHROUGH and lets envsubst pass them
+# through unchanged to the rendered output. ktranslate's own config
+# substitution machinery resolves them at container start time from the
+# container's env, which docker compose populates from the host's .env.
+SUBST_VARS='$GROUP $METALISTEN_PORT $TRAP_PORT $TRAP_COMMUNITY_REF $DISCOVERY_THREADS $POLL_INTERVAL_SEC $TARGETS_YAML $DEFAULT_COMMUNITIES_YAML $DEFAULT_V3_YAML $REPO_PATH $CRED_ENV_PASSTHROUGH'
 
 shopt -s nullglob
 GROUP_FILES=("${GROUPS_DIR}"/*.env)
@@ -60,21 +68,33 @@ for env_file in "${GROUP_FILES[@]}"; do
     source "${env_file}"
     set +a
 
-    for var in GROUP SNMP_VERSION TRAP_COMMUNITY TARGETS METALISTEN_PORT TRAP_PORT DISCOVERY_THREADS POLL_INTERVAL_SEC; do
+    for var in GROUP SNMP_VERSION TARGETS METALISTEN_PORT TRAP_PORT DISCOVERY_THREADS POLL_INTERVAL_SEC; do
       if [[ -z "${!var:-}" ]]; then
         echo "ERROR: ${env_file}: missing required variable ${var}" >&2
         exit 1
       fi
     done
 
+    # Catch the migration footgun: if any secret field still appears here,
+    # the user is using the old schema. Fail loudly so they move them to
+    # .env instead of silently committing creds.
+    for var in SNMP_V3_AUTH_PASS SNMP_V3_PRIV_PASS SNMP_V2_COMMUNITY TRAP_COMMUNITY; do
+      if [[ -n "${!var:-}" ]]; then
+        echo "ERROR: ${env_file}: ${var} must NOT be set here — move it to .env as <GROUP_UPPER>_${var}." >&2
+        exit 1
+      fi
+    done
+
     case "${SNMP_VERSION}" in
       v2c)
-        if [[ -z "${SNMP_V2_COMMUNITY:-}" ]]; then
-          echo "ERROR: ${env_file}: SNMP_VERSION=v2c requires SNMP_V2_COMMUNITY" >&2
-          exit 1
-        fi ;;
+        # No structural credential fields for v2c — the community lives
+        # entirely in .env as <GROUP>_SNMP_V2_COMMUNITY. docker compose
+        # interpolation fails at up-time if unset.
+        : ;;
       v3)
-        for var in SNMP_V3_USER SNMP_V3_AUTH_PROTOCOL SNMP_V3_AUTH_PASS SNMP_V3_PRIV_PROTOCOL SNMP_V3_PRIV_PASS; do
+        # The non-secret v3 fields (user, protocols) live here. The secret
+        # passphrases live in .env.
+        for var in SNMP_V3_USER SNMP_V3_AUTH_PROTOCOL SNMP_V3_PRIV_PROTOCOL; do
           if [[ -z "${!var:-}" ]]; then
             echo "ERROR: ${env_file}: SNMP_VERSION=v3 requires ${var}" >&2
             exit 1
@@ -136,27 +156,52 @@ for env_file in "${GROUP_FILES[@]}"; do
     TARGETS_YAML="${TARGETS_YAML%$'\n'}"
     export TARGETS_YAML
 
-    # Render the credential blocks conditional on SNMP version. The exact
-    # leading whitespace matters — these slot into `default_communities:`
-    # and `default_v3:` placeholders that are themselves at 4-space indent.
+    # Uppercase group name for the per-group secret envvar convention
+    # (CISCO_SNMP_V3_AUTH_PASS, PALO_SNMP_V2_COMMUNITY, etc.). These env
+    # vars live in .env on the host; the rendered configs carry literal
+    # ${...} references that ktranslate resolves at container start.
+    GROUP_UPPER=$(echo "${GROUP}" | tr '[:lower:]' '[:upper:]')
+
+    # Trap community is always a per-group secret; rendered configs
+    # reference \${<GROUP_UPPER>_TRAP_COMMUNITY}.
+    TRAP_COMMUNITY_REF="\${${GROUP_UPPER}_TRAP_COMMUNITY}"
+    export TRAP_COMMUNITY_REF
+
+    # Per-group secret envvar pass-through for the compose snippet's
+    # `environment:` block. Built per SNMP version. The `\$` escapes the
+    # heredoc's variable expansion so the literal `${...}` survives into
+    # docker compose's parsing pass.
     if [[ "${SNMP_VERSION}" == "v2c" ]]; then
-      DEFAULT_COMMUNITIES_YAML=$'\n      - '"${SNMP_V2_COMMUNITY}"
+      DEFAULT_COMMUNITIES_YAML=$'\n      - '"\${${GROUP_UPPER}_SNMP_V2_COMMUNITY}"
       DEFAULT_V3_YAML=" null"
+      CRED_ENV_PASSTHROUGH=$(cat <<EOF
+
+      - ${GROUP_UPPER}_SNMP_V2_COMMUNITY=\${${GROUP_UPPER}_SNMP_V2_COMMUNITY}
+      - ${GROUP_UPPER}_TRAP_COMMUNITY=\${${GROUP_UPPER}_TRAP_COMMUNITY}
+EOF
+)
     else
       DEFAULT_COMMUNITIES_YAML=" []"
       DEFAULT_V3_YAML=$(cat <<EOF
 
         user_name: ${SNMP_V3_USER}
         authentication_protocol: ${SNMP_V3_AUTH_PROTOCOL}
-        authentication_passphrase: ${SNMP_V3_AUTH_PASS}
+        authentication_passphrase: \${${GROUP_UPPER}_SNMP_V3_AUTH_PASS}
         privacy_protocol: ${SNMP_V3_PRIV_PROTOCOL}
-        privacy_passphrase: ${SNMP_V3_PRIV_PASS}
+        privacy_passphrase: \${${GROUP_UPPER}_SNMP_V3_PRIV_PASS}
         context_engine_id: ""
         context_name: ""
 EOF
 )
+      CRED_ENV_PASSTHROUGH=$(cat <<EOF
+
+      - ${GROUP_UPPER}_SNMP_V3_AUTH_PASS=\${${GROUP_UPPER}_SNMP_V3_AUTH_PASS}
+      - ${GROUP_UPPER}_SNMP_V3_PRIV_PASS=\${${GROUP_UPPER}_SNMP_V3_PRIV_PASS}
+      - ${GROUP_UPPER}_TRAP_COMMUNITY=\${${GROUP_UPPER}_TRAP_COMMUNITY}
+EOF
+)
     fi
-    export DEFAULT_COMMUNITIES_YAML DEFAULT_V3_YAML
+    export DEFAULT_COMMUNITIES_YAML DEFAULT_V3_YAML CRED_ENV_PASSTHROUGH
 
     envsubst "${SUBST_VARS}" < "${TEMPLATES_DIR}/discovery.yaml.tmpl" \
       > "${CONFIG_DIR}/discovery-${GROUP}.yaml"

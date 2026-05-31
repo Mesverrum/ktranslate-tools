@@ -63,6 +63,36 @@ if [[ -f .env ]]; then
   else
     _ok ".env GC_OTLP_KEY has been customized"
   fi
+
+  # Per-group secret check: for each group, verify the .env contains the
+  # credential envvars the rendered config will reference at startup.
+  # Missing values fail at `docker compose up` time with a less obvious
+  # error, so catching them here saves a debugging round.
+  shopt -s nullglob
+  for env_file in groups/*.env; do
+    group=$(awk -F= '/^GROUP=/{print $2; exit}' "${env_file}")
+    snmpv=$(awk -F= '/^SNMP_VERSION=/{print $2; exit}' "${env_file}")
+    [[ -z "${group}" || -z "${snmpv}" ]] && continue
+    upper=$(echo "${group}" | tr '[:lower:]' '[:upper:]')
+
+    # Every group needs <UPPER>_TRAP_COMMUNITY.
+    if ! grep -qE "^${upper}_TRAP_COMMUNITY=.+" .env; then
+      _fail ".env is missing ${upper}_TRAP_COMMUNITY (needed by group ${group})"
+    fi
+    case "${snmpv}" in
+      v3)
+        for f in SNMP_V3_AUTH_PASS SNMP_V3_PRIV_PASS; do
+          if ! grep -qE "^${upper}_${f}=.+" .env; then
+            _fail ".env is missing ${upper}_${f} (needed by v3 group ${group})"
+          fi
+        done ;;
+      v2c)
+        if ! grep -qE "^${upper}_SNMP_V2_COMMUNITY=.+" .env; then
+          _fail ".env is missing ${upper}_SNMP_V2_COMMUNITY (needed by v2c group ${group})"
+        fi ;;
+    esac
+  done
+  shopt -u nullglob
 fi
 
 # --- At least one group defined ---

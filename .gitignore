@@ -1,15 +1,14 @@
-# Local secrets — never commit.
+# Local-only files. Secrets, host-specific state, runtime artifacts.
+
+# .env holds all SNMP credentials, the GitHub PAT, and Grafana Cloud
+# OTLP key. Never commit.
 .env
+
+# Alloy config — derived from .sample but may contain host-specific paths.
 config.alloy
 
-# Real group configs (with credentials). Only the *.env.sample files are
-# committed; the actual groups/<name>.env files contain real community
-# strings / SNMPv3 passphrases and stay local.
-groups/*.env
-!groups/*.env.sample
-
-# Discovery runtime artifacts. The poller @-includes state/devices-<group>.yaml,
-# which is rewritten on every discovery run by scripts/run-discovery.sh.
+# Discovery runtime artifacts (state/devices-<group>.yaml is rewritten
+# by scripts/run-discovery.sh on every poll cycle).
 state/*.yaml
 !state/.gitkeep
 
@@ -30,5 +29,12 @@ desktop.ini
 .vscode/
 .idea/
 
-# Note: config/*.yaml AND compose-groups.generated.yaml ARE committed
-# under this design — they're CI-rendered artifacts of git's groups/.
+# Note on what's intentionally NOT in this list:
+#
+# - groups/*.env       structural per-group config; holds no secrets.
+#                      Tracked in git so the GitOps flow can render from it.
+# - config/*.yaml      CI-rendered output of generate-groups.sh.
+# - compose-groups.generated.yaml
+#                      CI-rendered. Both this and config/*.yaml are
+#                      machine-edits committed by github-actions[bot]
+#                      via .github/workflows/render-configs.yaml.

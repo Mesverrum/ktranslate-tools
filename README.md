@@ -35,9 +35,41 @@ ktranslate pollers re-read snmp.yaml — no container restart
 Key properties:
 
 - **No inbound on the docker host.** The sidecar only initiates connections (to git, to its own docker.sock). Grafana also only initiates (to GitHub). Nothing on the ktranslate host accepts external admin traffic.
-- **Git is the complete source of truth.** Both the inputs (`groups/<name>.env`) and the rendered outputs (`config/*.yaml`, `compose-groups.generated.yaml`) live in the repo. `git checkout <sha>` is a complete snapshot of the running state at that commit.
+- **Git is the complete source of truth — for everything except secrets.** Both the inputs (`groups/<name>.env`) and the rendered outputs (`config/*.yaml`, `compose-groups.generated.yaml`) live in the repo. `git checkout <sha>` is a complete snapshot of the running *structural* state at that commit.
 - **CI does the rendering, not the host.** The host's sidecar consumes what CI produces. The host doesn't need envsubst / yq / bash scripts installed for runtime operation.
 - **Pull-mode round-trip latency is the only cost.** Default 60s between change and apply. Tunable via `GIT_POLL_INTERVAL`.
+
+### Secrets boundary
+
+Credentials never leave the host. The rendered configs that get committed
+to git carry literal `${...}` envvar references — not real passphrases or
+community strings — for every secret field. At container start, docker
+compose populates each ktranslate poller's environment from the local
+`.env`, and ktranslate's own config-substitution machinery resolves the
+references inside its `snmp.yaml`.
+
+| Lives in git (`groups/<name>.env`) | Lives only in `.env` on the host  |
+|---|---|
+| `GROUP`, `SNMP_VERSION`           | `<GROUP>_SNMP_V3_AUTH_PASS`        |
+| `SNMP_V3_USER`                    | `<GROUP>_SNMP_V3_PRIV_PASS`        |
+| `SNMP_V3_AUTH_PROTOCOL` (e.g. SHA)| `<GROUP>_SNMP_V2_COMMUNITY`        |
+| `SNMP_V3_PRIV_PROTOCOL` (e.g. AES)| `<GROUP>_TRAP_COMMUNITY`           |
+| `TARGETS` (CIDRs to scan)         | `GC_OTLP_KEY`, `GIT_TOKEN`, etc.   |
+| `METALISTEN_PORT`, `TRAP_PORT`    |                                    |
+| `DISCOVERY_THREADS`, `POLL_INTERVAL_SEC` |                             |
+
+**Implication for the Grafana admin UX:** the form drives changes to
+structural fields (poll interval, ports, scan targets, adding/removing
+groups). It cannot rotate credentials — that's still a local edit on the
+host's `.env`, followed by a container restart (or USR2) on the affected
+poller. For shops that need browser-driven credential rotation too, the
+fix is plugging in an external secret backend (Vault, AWS Secrets Manager,
+Doppler) — explicitly out of scope for the MVP.
+
+The generator catches the migration footgun: if you leave a secret field
+(`SNMP_V3_AUTH_PASS`, `SNMP_V2_COMMUNITY`, `TRAP_COMMUNITY`) inside a
+`groups/<name>.env` file by mistake, CI rejects the change rather than
+silently committing the secret to git.
 
 ## Repository layout
 
@@ -75,36 +107,44 @@ ktranslate-tools/
 
 ## Quickstart
 
-This whole repo is meant to be **forked into your own (private) git repo** for your
-actual deployment. The fork holds your real credentials in `groups/*.env`; this
-public template stays as a starting point.
+This repo is meant to be **forked** to your own GitHub account for your
+actual deployment. Because `groups/<name>.env` no longer carries secrets,
+the fork can be public or private — your choice. Real credentials never
+get committed.
 
 ```bash
-# 1. Fork ktranslate-tools to a private repo (GitHub UI). Clone the fork.
+# 1. Fork ktranslate-tools (GitHub UI). Clone the fork on your docker host.
 git clone git@github.com:<you>/ktranslate-tools.git
 cd ktranslate-tools
 
-# 2. Set up the runtime files
+# 2. Set up the local-only files (these stay on the host, never committed).
 cp .env.sample .env
 cp config.alloy.sample config.alloy
+
+# 3. Edit .env with:
+#    - Grafana Cloud OTLP credentials (GC_OTLP_URL, GC_OTLP_ACCOUNT, GC_OTLP_KEY)
+#    - Per-group SNMP secrets (CISCO_SNMP_V3_AUTH_PASS, CISCO_SNMP_V3_PRIV_PASS,
+#      CISCO_TRAP_COMMUNITY, PALO_SNMP_V2_COMMUNITY, PALO_TRAP_COMMUNITY)
+#    - GIT_TOKEN (a fine-grained PAT for this fork, contents:read scope)
+vim .env
+
+# 4. Set up the per-group structural files. These DO get committed — they
+#    hold no secrets, just SNMP version / username / protocols / CIDRs /
+#    ports / polling intervals.
 cp groups/cisco.env.sample groups/cisco.env
 cp groups/palo.env.sample  groups/palo.env
+vim groups/cisco.env  groups/palo.env
 
-# 3. Edit .env with your Grafana Cloud OTLP creds
-# 4. Edit groups/*.env with your SNMP creds + scan targets
-
-# 5. Generate the rendered outputs locally for the first time
-./scripts/generate-groups.sh
-git add groups/ config/ compose-groups.generated.yaml
+# 5. Commit groups/. CI will render config/ and compose-groups.generated.yaml
+#    automatically on push.
+git add groups/cisco.env groups/palo.env
 git commit -m "Initial group configs"
-git push
+git push   # → triggers .github/workflows/render-configs.yaml
 
-# 6. Create a fine-grained PAT scoped to this repo with contents:read.
-#    Export it on the host:
-export GIT_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx
-export GIT_BRANCH=main
+# 6. After CI finishes, pull its rendered outputs back down to the host.
+git pull
 
-# 7. Bring up the stack
+# 7. Bring up the stack.
 make up
 make logs
 ```

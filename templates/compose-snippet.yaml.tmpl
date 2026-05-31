@@ -7,7 +7,7 @@
       # (which rebrands flow data as integrations/ktranslate-netflow) doesn't
       # touch SNMP telemetry, and so each group is separable in Grafana.
       - OTEL_SERVICE_NAME=ktranslate-snmp-${GROUP}
-      - OTEL_EXPORTER_OTLP_COMPRESSION=${OTEL_EXPORTER_OTLP_COMPRESSION}
+      - OTEL_EXPORTER_OTLP_COMPRESSION=${OTEL_EXPORTER_OTLP_COMPRESSION}${CRED_ENV_PASSTHROUGH}
     volumes:
       - type: bind
         source: ${REPO_PATH}/config/poller-${GROUP}.yaml
@@ -41,7 +41,7 @@
     profiles: ["discovery"]
     environment:
       - OTEL_SERVICE_NAME=ktranslate-discover-${GROUP}
-      - OTEL_EXPORTER_OTLP_COMPRESSION=${OTEL_EXPORTER_OTLP_COMPRESSION}
+      - OTEL_EXPORTER_OTLP_COMPRESSION=${OTEL_EXPORTER_OTLP_COMPRESSION}${CRED_ENV_PASSTHROUGH}
     volumes:
       - type: bind
         source: ${REPO_PATH}/state/discovery-${GROUP}.runtime.yaml
