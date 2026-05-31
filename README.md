@@ -1,160 +1,180 @@
 # ktranslate-tools
 
-Operational tooling for [ktranslate](https://github.com/kentik/ktranslate/)
-deployments. Lets SolarWinds/Zabbix-shaped admins manage SNMP polling
-groups, credentials, and devices via a Grafana point-and-click workflow,
-with a small reconciler sidecar applying changes on the ktranslate host —
-**no inbound ports required**.
+A self-contained, GitOps-driven deployment of [ktranslate](https://github.com/kentik/ktranslate/)
+for SolarWinds/Zabbix-shaped admins. Edit credentials and device lists in a
+Grafana form, push to git, the rendered configs land in the repo via CI,
+and a reconciler sidecar on the host pulls and applies them — **no inbound
+ports to your ktranslate host, no kubectl, no editing files on the box.**
 
-Designed to plug into the multi-credential-group layout from
-[KtransToGrafana](https://github.com/Mesverrum/KtransToGrafana)'s
-`multicontainer_example` branch, but the sidecar is reusable anywhere that
-file layout is followed.
-
-## Status
-
-Pre-release. The pull-mode reconciler (this branch) replaces an earlier
-push-mode design where the sidecar exposed REST endpoints for write —
-that direction got rejected because it required inbound traffic to the
-ktranslate host. The pull model trades a couple seconds of latency for
-zero firewall surface area.
-
-## Architecture
+## How it fits together
 
 ```
 Admin (browser)
   │
   ▼
-Grafana
-  │  Business Forms Panel POSTs YAML via Grafana datasource proxy
+Grafana Business Forms Panel
+  │  POST to GitHub contents API
+  │  (via Grafana datasource proxy — token stays server-side)
   ▼
-GitHub contents API   ←──  (commits the change directly to main)
+groups/<name>.env in this repo
   │
-  │  PUT /repos/<owner>/<config-repo>/contents/groups/<name>.env
+  │  push triggers .github/workflows/render-configs.yaml
   ▼
-ktranslate-config repo  ←──  source of truth for groups/*.env
-  │
-  │  git fetch + reset (every GIT_POLL_INTERVAL seconds)
+GitHub Actions runs scripts/generate-groups.sh
+  │  commits config/*.yaml + compose-groups.generated.yaml
+  │  back to the same branch
   ▼
-ktranslate-tools admin sidecar
-  │  diff against /workspace/groups/*.env → copy changed files
-  │  shell out to scripts/generate-groups.sh
+ktranslate-admin sidecar (running on your docker host)
+  │  git fetch + git reset --hard origin/<branch>  (every 60s)
+  │  diff config/poller-*.yaml against last-applied SHA
   │  docker compose kill -s USR2 ktranslate_snmp_<group>
   ▼
-ktranslate poller(s)
-  │  re-read snmp.yaml (which @-includes state/devices-<group>.yaml)
-  ▼
-new config applied — no container restart
+ktranslate pollers re-read snmp.yaml — no container restart
 ```
 
 Key properties:
 
-- **No inbound on the ktranslate host.** The sidecar only initiates connections (to git, to its own docker.sock for SIGUSR2). Grafana also only initiates (to GitHub). The ktranslate host accepts nothing from the outside for admin purposes.
-- **Git is the source of truth.** `git log` is the audit, `git revert` is the undo, branches are how you stage changes for review.
-- **One auth token per direction.** A GitHub PAT lives in a Grafana datasource (server-side, never exposed to the browser); a separate PAT lives in the sidecar's env (or the same one if it has both read and write). Both can be scoped to a single repo.
-- **Polling latency is the only price.** Default 60s — change in Grafana, wait ≤60s, applied. Tunable via `GIT_POLL_INTERVAL`.
+- **No inbound on the docker host.** The sidecar only initiates connections (to git, to its own docker.sock). Grafana also only initiates (to GitHub). Nothing on the ktranslate host accepts external admin traffic.
+- **Git is the complete source of truth.** Both the inputs (`groups/<name>.env`) and the rendered outputs (`config/*.yaml`, `compose-groups.generated.yaml`) live in the repo. `git checkout <sha>` is a complete snapshot of the running state at that commit.
+- **CI does the rendering, not the host.** The host's sidecar consumes what CI produces. The host doesn't need envsubst / yq / bash scripts installed for runtime operation.
+- **Pull-mode round-trip latency is the only cost.** Default 60s between change and apply. Tunable via `GIT_POLL_INTERVAL`.
 
 ## Repository layout
 
 ```
 ktranslate-tools/
-├── admin-sidecar/          # the pull-mode reconciler container
+├── compose-base.yaml                    # static services (flow, syslog, alloy, admin sidecar)
+├── compose-groups.generated.yaml        # ★ rendered by CI from groups/*.env
+├── groups/                              # canonical group definitions (input)
+│   ├── cisco.env.sample                 # template — copy to cisco.env and edit
+│   └── palo.env.sample
+├── config/                              # ★ rendered by CI from groups/*.env
+│   ├── discovery-<group>.yaml           #   (each group's discovery + poller configs)
+│   └── poller-<group>.yaml
+├── templates/                           # the substitution templates the generator uses
+├── scripts/
+│   ├── generate-groups.sh               # rendered by CI; can run locally for testing
+│   ├── run-discovery.sh                 # populates state/devices-<group>.yaml
+│   └── preflight.sh
+├── state/                               # discovery runtime; gitignored
+├── admin-sidecar/                       # the pull-mode reconciler
 │   ├── Dockerfile
 │   ├── requirements.txt
 │   └── app/
-│       ├── main.py         # FastAPI app — /healthz, /status, runs the poll loop
-│       ├── git_sync.py     # fetch → diff → copy → regenerate → signal
-│       ├── operations.py   # shells out to KtransToGrafana scripts + SIGUSR2
-│       └── env_parser.py   # read/write groups/*.env preserving comments
-├── grafana/                # dashboards (in progress)
-│   └── dashboards/
-└── examples/
-    └── compose.yaml        # overlay to drop the sidecar into a KtransToGrafana stack
+│       ├── main.py                      # FastAPI app: /healthz, /status, runs the poll loop
+│       ├── git_sync.py                  # fetch + reset + diff + signal
+│       └── operations.py                # docker compose kill -s USR2 for affected pollers
+├── .github/workflows/
+│   └── render-configs.yaml              # CI: groups/** changes trigger a re-render + commit
+├── .env.sample
+├── config.alloy.sample
+└── Makefile                             # make up / down / logs / discover / sync-status
 ```
 
-## Quickstart (pull-mode)
+★ = files written by CI, not by hand.
 
-Assumes you have:
+## Quickstart
 
-- A KtransToGrafana checkout on the `multicontainer_example` branch with the
-  stack running (`make up` happy).
-- A **separate** git repo (e.g. `ktranslate-config`) that will hold the
-  canonical `groups/*.env` — initially seed it by copying your local
-  `groups/*.env` into the repo's root, then push.
-- A GitHub PAT with read access to that repo (the `contents:read` scope is
-  enough for the sidecar; the Grafana form path needs `contents:write`).
-
-Run the sidecar from your KtransToGrafana checkout:
+This whole repo is meant to be **forked into your own (private) git repo** for your
+actual deployment. The fork holds your real credentials in `groups/*.env`; this
+public template stays as a starting point.
 
 ```bash
-# Export the reconciler env (or put these in .env)
-export GIT_REPO_URL=https://github.com/<owner>/ktranslate-config.git
-export GIT_BRANCH=main
+# 1. Fork ktranslate-tools to a private repo (GitHub UI). Clone the fork.
+git clone git@github.com:<you>/ktranslate-tools.git
+cd ktranslate-tools
+
+# 2. Set up the runtime files
+cp .env.sample .env
+cp config.alloy.sample config.alloy
+cp groups/cisco.env.sample groups/cisco.env
+cp groups/palo.env.sample  groups/palo.env
+
+# 3. Edit .env with your Grafana Cloud OTLP creds
+# 4. Edit groups/*.env with your SNMP creds + scan targets
+
+# 5. Generate the rendered outputs locally for the first time
+./scripts/generate-groups.sh
+git add groups/ config/ compose-groups.generated.yaml
+git commit -m "Initial group configs"
+git push
+
+# 6. Create a fine-grained PAT scoped to this repo with contents:read.
+#    Export it on the host:
 export GIT_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx
-export GIT_POLL_INTERVAL=60
+export GIT_BRANCH=main
 
-# Bring up the sidecar alongside the rest of the stack
-docker compose \
-  -f compose-base.yaml \
-  -f compose-groups.generated.yaml \
-  -f /home/mnetterfield/git/ktranslate-tools/examples/compose.yaml \
-  up -d --build ktranslate-admin
-
-# Watch it reconcile
-docker compose ... logs -f ktranslate-admin
+# 7. Bring up the stack
+make up
+make logs
 ```
 
-A successful first reconcile prints something like:
+On boot the sidecar will pull HEAD, see config/poller-*.yaml as "new" relative
+to nothing, and signal each poller to reload. From there it polls every
+`GIT_POLL_INTERVAL` seconds (default 60).
 
-```
-ktranslate-admin: reconciler starting: repo=https://github.com/... branch=main interval=60s
-ktranslate-admin.git: cloning https://github.com/... into /git-cache
-ktranslate-admin.git: copied cisco.env (new)
-ktranslate-admin.git: sync: applying changes to ['cisco']
-ktranslate-admin.ops: running /workspace/scripts/generate-groups.sh
-ktranslate-admin.ops: sent SIGUSR2 to ktranslate_snmp_cisco
-```
-
-Subsequent polls with no remote changes are quiet — only diffs log.
-
-Ops visibility (read-only):
+After this initial setup, all subsequent edits should land via push:
 
 ```bash
-# From the docker host or another container in the same network
-curl http://ktranstografana-ktranslate-admin-1:8000/status | jq
+# Edit a value
+vim groups/cisco.env
+
+# Push
+git add groups/cisco.env && git commit -m "Bump cisco poll interval" && git push
+
+# Wait < 60s for the sidecar to pick it up
+make sync-status
 ```
 
-## What's coming next
+CI handles regenerating `config/` and `compose-groups.generated.yaml` between
+your push and the sidecar's next poll. You should never need to edit those
+files by hand.
 
-- **Grafana dashboards** (the missing half of this branch) — a Business
-  Forms panel that POSTs to the GitHub contents API, prefilled from the
-  current repo state. That's the "Solarwinds-shaped" admin UX.
-- **Group deletion** — the sidecar copies new/changed files but doesn't
-  yet remove groups when they vanish from git. Needs a `docker compose
-  down ktranslate_snmp_<group>` step in addition to the file delete.
-- **Pre-apply validation** — run `generate-groups.sh` against a temp dir
-  first; only promote to the live workspace if it succeeds. Today a bad
-  commit makes the sidecar log loudly and leave the local files in a
-  half-applied state.
+## Adding a new credential group
 
-## Why pull mode
+```bash
+cp groups/cisco.env.sample groups/fortinet.env
+# Edit: set GROUP=fortinet, fill creds, assign unique ports
+git add groups/fortinet.env && git commit -m "Add fortinet group" && git push
 
-ktranslate is a great polling engine, but day-to-day operations (adding a
-new credential group, rotating a community string, removing a decommissioned
-device) currently require editing files on disk and running shell scripts.
-That's fine for SREs but it's a non-starter for network operations teams
-coming from SolarWinds, Zabbix, or PRTG, where everything is point-and-click.
+# CI renders config/discovery-fortinet.yaml + poller-fortinet.yaml +
+# adds two services (ktranslate_snmp_fortinet + discover_fortinet) to
+# compose-groups.generated.yaml.
 
-The original design solved this with an inbound REST API plus Grafana
-Business Forms. That design works, but exposing an admin port on the
-ktranslate host is the kind of thing that fails a security review.
+# The sidecar will detect the new poller config but won't auto-start a
+# new service for it — bring it up explicitly:
+make up
 
-Pull mode inverts the flow: Grafana writes to git, git is polled by the
-sidecar, the sidecar applies. The host listens for nothing admin-related.
-You trade some seconds of latency for "no firewall ask, no token sitting
-on a public endpoint."
+# Run initial discovery
+make discover GROUP=fortinet
+```
 
-For shops that already use NetBox as their network source of truth,
-KtransToGrafana's `multicontainer_netbox` branch is probably a better
-starting point — NetBox already provides a polished CRUD UI for devices.
-This tooling is aimed at the shops that don't (yet) run NetBox.
+The "sidecar won't auto-start new pollers" behavior is intentional for the
+MVP — starting/stopping containers is a higher-stakes action than reloading
+their config. A future iteration will lift this.
+
+## What's NOT in this repo (yet)
+
+- **Grafana dashboards** — the Business Forms panel that drives the
+  GitOps cycle from a point-and-click UI is being built on a follow-up
+  branch (`dashboards/initial`). Until then, edits are via direct git push.
+- **Group deletion via the sidecar** — removing a `groups/<name>.env` will
+  cause CI to drop the group from `compose-groups.generated.yaml`, but the
+  sidecar won't tear down the existing container. Manual `docker compose
+  down ktranslate_snmp_<name>` is needed.
+- **Pre-apply validation** — currently CI fails if the generator can't
+  render, but a malformed *output* (e.g. ktranslate would reject the YAML
+  at parse time) won't be caught until the poller reloads. Wiring in a
+  `ktranslate --validate` step on the action is on the roadmap.
+- **PR-review mode** — currently CI direct-pushes the rendered outputs to
+  the same branch. For teams that want a review gate before changes apply,
+  a future option will open a PR instead. Tracked as a TODO.
+
+## Origins
+
+The file layout (compose-base.yaml, the generator, the templates, the
+multi-group-per-credential-set pattern) originates from
+[KtransToGrafana](https://github.com/Mesverrum/KtransToGrafana)'s
+`multicontainer_example` branch — a learning example for the same shape
+without the GitOps + Grafana-form layer on top. This repo is the
+production-leaning evolution of that pattern.

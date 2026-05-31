@@ -1,14 +1,15 @@
 """
-Pull-mode admin sidecar for KtransToGrafana's multi-credential-group layout.
+Pull-mode admin sidecar.
 
-The sidecar runs a background poll loop that reconciles a git repo's
-groups/*.env against the local workspace, then regenerates the
-KtransToGrafana configs and signals affected pollers. No inbound write
-endpoints — admins author config via a Grafana Business Forms dashboard
-that commits to the same git repo.
+Polls the same git repo the sidecar lives in (its bind-mount /workspace
+is the host's checkout), reconciles HEAD against the last-applied SHA,
+and signals affected pollers. CI is responsible for rendering the
+poller configs and compose snippet; the sidecar only consumes them.
 
 A small FastAPI server stays up for /healthz and /status so ops can
-spot a stuck reconciler at a glance.
+spot a stuck reconciler at a glance. No write endpoints — admins
+author changes via the Grafana Business Forms dashboard that commits
+to git, CI renders the outputs, sidecar pulls and applies.
 """
 import asyncio
 import logging
@@ -18,7 +19,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 
-from .git_sync import GitConfig, SyncStatus, sync_once
+from .git_sync import GitConfig, SyncStatus, configure_auth, sync_once
 from .operations import OperationError
 
 
@@ -36,17 +37,15 @@ _git_config: GitConfig | None = None
 
 
 async def _poll_loop() -> None:
-    """Background reconciler — fetch + diff + apply on a fixed cadence."""
     if _git_config is None:
-        log.error("GIT_REPO_URL not set; sidecar will idle. Configure it and restart.")
+        log.error("GitConfig not initialized; sidecar will idle.")
         return
     log.info(
-        "reconciler starting: repo=%s branch=%s interval=%ds workspace=%s",
-        _git_config.repo_url, _git_config.branch, POLL_INTERVAL, WORKSPACE,
+        "reconciler starting: branch=%s interval=%ds workspace=%s",
+        _git_config.branch, POLL_INTERVAL, WORKSPACE,
     )
     while True:
         try:
-            # sync_once is sync (subprocess heavy); run it off the event loop.
             await asyncio.to_thread(sync_once, _git_config, WORKSPACE, _status)
         except OperationError as exc:
             log.error("sync error: %s", exc)
@@ -60,6 +59,7 @@ async def _poll_loop() -> None:
 async def lifespan(app: FastAPI):
     global _git_config
     _git_config = GitConfig.from_env()
+    configure_auth(_git_config.token)
     task = asyncio.create_task(_poll_loop())
     try:
         yield
@@ -70,11 +70,11 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="ktranslate-tools admin (pull mode)",
     description=(
-        "Reconciles a git repo's groups/*.env into a local KtransToGrafana "
-        "checkout and signals pollers. Read-only /healthz and /status only — "
-        "no inbound write endpoints."
+        "Reconciles this repo's git remote against the local checkout and "
+        "signals affected pollers. Read-only /healthz and /status — no "
+        "inbound write endpoints."
     ),
-    version="0.2.0",
+    version="0.3.0",
     lifespan=lifespan,
 )
 
@@ -87,11 +87,11 @@ def healthz() -> dict[str, str]:
 @app.get("/status")
 def status() -> dict:
     return {
-        "repo_url": _git_config.repo_url if _git_config else None,
         "branch": _git_config.branch if _git_config else None,
         "poll_interval_sec": POLL_INTERVAL,
         "last_attempt_at": _status.last_attempt_at.isoformat() if _status.last_attempt_at else None,
         "last_success_at": _status.last_success_at.isoformat() if _status.last_success_at else None,
+        "last_applied_sha": _status.last_applied_sha,
         "last_error": _status.last_error,
         "last_changed_groups": _status.last_changed_groups,
         "total_attempts": _status.total_attempts,

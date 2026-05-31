@@ -1,3 +1,18 @@
+# Local secrets — never commit.
+.env
+config.alloy
+
+# Real group configs (with credentials). Only the *.env.sample files are
+# committed; the actual groups/<name>.env files contain real community
+# strings / SNMPv3 passphrases and stay local.
+groups/*.env
+!groups/*.env.sample
+
+# Discovery runtime artifacts. The poller @-includes state/devices-<group>.yaml,
+# which is rewritten on every discovery run by scripts/run-discovery.sh.
+state/*.yaml
+!state/.gitkeep
+
 # Python
 __pycache__/
 *.py[cod]
@@ -5,7 +20,7 @@ __pycache__/
 .venv/
 venv/
 
-# Editor / OS noise
+# OS / editor noise
 .DS_Store
 Thumbs.db
 desktop.ini
@@ -15,5 +30,5 @@ desktop.ini
 .vscode/
 .idea/
 
-# Local Docker artifacts
-*.local.yaml
+# Note: config/*.yaml AND compose-groups.generated.yaml ARE committed
+# under this design — they're CI-rendered artifacts of git's groups/.
