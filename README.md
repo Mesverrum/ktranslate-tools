@@ -1,220 +1,155 @@
 # ktranslate-tools
 
-A self-contained, GitOps-driven deployment of [ktranslate](https://github.com/kentik/ktranslate/)
-for SolarWinds/Zabbix-shaped admins. Edit credentials and device lists in a
-Grafana form, push to git, the rendered configs land in the repo via CI,
-and a reconciler sidecar on the host pulls and applies them — **no inbound
-ports to your ktranslate host, no kubectl, no editing files on the box.**
+Manage [ktranslate](https://github.com/kentik/ktranslate/) deployments through
+Grafana Fleet Management. Desired state lives in Fleet pipelines on your own
+Grafana Cloud stack. A small sidecar on the ktranslate host reads it every
+30 seconds, renders the group files your deployment generates from, and runs
+your apply command. There are no inbound ports on the ktranslate host, and
+SNMP credentials never leave that host.
+
+This replaces the older GitOps design where git was the control plane and CI
+rendered configs back into the repo. That line is archived in the
+`gitops-main-93c9450` and `gitops-pull-mode-ccf84fd` tags.
 
 ## How it fits together
 
 ```
-Admin (browser)
-  │
+Grafana Pages app or fleet_ctl.py
+  │  writes comment-only River blocks
   ▼
-Grafana Business Forms Panel
-  │  POST to GitHub contents API
-  │  (via Grafana datasource proxy — token stays server-side)
+Fleet pipelines on your stack (ktrans_site_*, ktrans_listener_*, ktrans_engine_*)
+  │  GetConfig every 30s
   ▼
-groups/<name>.env in this repo
-  │
-  │  push triggers .github/workflows/render-configs.yaml
+ktrans-sidecar (sidecar/reconciler.py, on the ktranslate host)
+  │  renders <site>.env group files + listeners.json
+  │  runs your APPLY / RELOAD / UPGRADE commands
   ▼
-GitHub Actions runs scripts/generate-groups.sh
-  │  commits config/*.yaml + compose-groups.generated.yaml
-  │  back to the same branch
-  ▼
-ktranslate-admin sidecar (running on your docker host)
-  │  git fetch + git reset --hard origin/<branch>  (every 60s)
-  │  diff config/poller-*.yaml against last-applied SHA
-  │  docker compose kill -s USR2 ktranslate_snmp_<group>
-  ▼
-ktranslate pollers re-read snmp.yaml — no container restart
+Your ktranslate deployment (for example KtransToGrafana)
 ```
 
-Key properties:
+The sidecar never talks to ktranslate directly. It renders files and runs
+commands you configure, so the same control plane works for a Docker Compose
+deployment or a Kubernetes one.
 
-- **No inbound on the docker host.** The sidecar only initiates connections (to git, to its own docker.sock). Grafana also only initiates (to GitHub). Nothing on the ktranslate host accepts external admin traffic.
-- **Git is the complete source of truth — for everything except secrets.** Both the inputs (`groups/<name>.env`) and the rendered outputs (`config/*.yaml`, `compose-groups.generated.yaml`) live in the repo. `git checkout <sha>` is a complete snapshot of the running *structural* state at that commit.
-- **CI does the rendering, not the host.** The host's sidecar consumes what CI produces. The host doesn't need envsubst / yq / bash scripts installed for runtime operation.
-- **Pull-mode round-trip latency is the only cost.** Default 60s between change and apply. Tunable via `GIT_POLL_INTERVAL`.
+## Pipeline contract
 
-### Secrets boundary
+All state travels as YAML inside comment-only River blocks. Fleet delivers
+the matching blocks to collectors registered with `role="ktrans-sidecar"`.
 
-Credentials never leave the host. The rendered configs that get committed
-to git carry literal `${...}` envvar references — not real passphrases or
-community strings — for every secret field. At container start, docker
-compose populates each ktranslate poller's environment from the local
-`.env`, and ktranslate's own config-substitution machinery resolves the
-references inside its `snmp.yaml`.
+| Pipeline | Block | Holds |
+|---|---|---|
+| `ktrans_site_<id>` | `sidecar_state` | CIDRs, ignores, poll interval, discovery threads, metalisten/trap ports, `aws_secret_name`, `rescan_nonce`, `revision` |
+| `ktrans_listener_<name>` | `sidecar_listener` | One non-SNMP listener: `netflow`, `sflow`, or `syslog`, with listen and meta ports |
+| `ktrans_engine_default` | `sidecar_engine` | Ktranslate and Alloy images, maintenance freeze, `reload_nonce` |
+| `ktrans_engine_canary` | `sidecar_engine` | Same, for collectors with `upgrade_ring="canary"` |
 
-| Lives in git (`groups/<name>.env`) | Lives only in `.env` on the host  |
+Credentials never go to Fleet. SNMP communities and v3 secrets stay in
+`local-secrets/<site>.env` on the collector host (mode 0600), or behind the
+`aws_secret_name` reference your deployment resolves.
+
+## Components
+
+| Path | What |
 |---|---|
-| `GROUP`, `SNMP_VERSION`           | `<GROUP>_SNMP_V3_AUTH_PASS`        |
-| `SNMP_V3_USER`                    | `<GROUP>_SNMP_V3_PRIV_PASS`        |
-| `SNMP_V3_AUTH_PROTOCOL` (e.g. SHA)| `<GROUP>_SNMP_V2_COMMUNITY`        |
-| `SNMP_V3_PRIV_PROTOCOL` (e.g. AES)| `<GROUP>_TRAP_COMMUNITY`           |
-| `TARGETS` (CIDRs to scan)         | `GC_OTLP_KEY`, `GIT_TOKEN`, etc.   |
-| `METALISTEN_PORT`, `TRAP_PORT`    |                                    |
-| `DISCOVERY_THREADS`, `POLL_INTERVAL_SEC` |                             |
+| `fleet_ctl.py` | CLI: `plan`, `import`, `list`, `export-sites`, `rescan`, `engine`. Dry run by default, `--apply` writes. Every plan is round-tripped through the reconciler's own validators before it is sent. |
+| `sidecar/reconciler.py` | The host sidecar. Registers as a Fleet collector, renders group files and `listeners.json`, enforces the image allowlist, port registry, and maintenance freeze, and reports status back as collector attributes. |
+| `sidecar/install-host.sh` | Writes `/etc/ktrans-sidecar/sidecar.env`, installs the systemd unit. Needs root plus `FLEET_BASE` and `FLEET_INSTANCE_ID`. |
+| `sidecar/docker-compose.yaml` | Container form of the sidecar. Needs `.env.fm` next to it holding `FM_TOKEN=...`. |
+| `pages/` | Grafana Pages source for the Fleet Control page (sites, listeners, engines, telemetry). Generated project files (`packages/`, `.gcx-page.json`) are not committed, see `pages/README.md`. |
+| `examples/` | Structural example group files and listeners with no secrets, plus a pointer to the verified lab k3s apply example. |
+| `tests/` | Offline unit tests for the reconciler and `fleet_ctl.py`. |
 
-**Implication for the Grafana admin UX:** the form drives changes to
-structural fields (poll interval, ports, scan targets, adding/removing
-groups). It cannot rotate credentials — that's still a local edit on the
-host's `.env`, followed by a container restart (or USR2) on the affected
-poller. For shops that need browser-driven credential rotation too, the
-fix is plugging in an external secret backend (Vault, AWS Secrets Manager,
-Doppler) — explicitly out of scope for the MVP.
+## Safety properties
 
-The generator catches the migration footgun: if you leave a secret field
-(`SNMP_V3_AUTH_PASS`, `SNMP_V2_COMMUNITY`, `TRAP_COMMUNITY`) inside a
-`groups/<name>.env` file by mistake, CI rejects the change rather than
-silently committing the secret to git.
-
-## Repository layout
-
-```
-ktranslate-tools/
-├── compose-base.yaml                    # static services (flow, syslog, alloy, admin sidecar)
-├── compose-groups.generated.yaml        # ★ rendered by CI from groups/*.env
-├── groups/                              # canonical group definitions (input)
-│   ├── cisco.env.sample                 # template — copy to cisco.env and edit
-│   └── palo.env.sample
-├── config/                              # ★ rendered by CI from groups/*.env
-│   ├── discovery-<group>.yaml           #   (each group's discovery + poller configs)
-│   └── poller-<group>.yaml
-├── templates/                           # the substitution templates the generator uses
-├── scripts/
-│   ├── generate-groups.sh               # rendered by CI; can run locally for testing
-│   ├── run-discovery.sh                 # populates state/devices-<group>.yaml
-│   └── preflight.sh
-├── state/                               # discovery runtime; gitignored
-├── admin-sidecar/                       # the pull-mode reconciler
-│   ├── Dockerfile
-│   ├── requirements.txt
-│   └── app/
-│       ├── main.py                      # FastAPI app: /healthz, /status, runs the poll loop
-│       ├── git_sync.py                  # fetch + reset + diff + signal
-│       └── operations.py                # docker compose kill -s USR2 for affected pollers
-├── .github/workflows/
-│   └── render-configs.yaml              # CI: groups/** changes trigger a re-render + commit
-├── .env.sample
-├── config.alloy.sample
-└── Makefile                             # make up / down / logs / discover / sync-status
-```
-
-★ = files written by CI, not by hand.
+- **Fail closed on ports.** Site and listener ports go through one registry,
+  including reserved host ports (`RESERVED_TCP_PORTS` / `RESERVED_UDP_PORTS`
+  override the defaults). Any conflict blocks every write and apply until
+  Fleet is fixed.
+- **Invalid sites keep their last file.** Files are pruned only for sites
+  removed from Fleet, and only files the sidecar itself rendered.
+- **Image allowlist.** Engine images must match `ALLOWED_IMAGE_PREFIXES`
+  (upstream `kentik/ktranslate:`, `quay.io/kentik/ktranslate:`,
+  `grafana/alloy:` by default; add your own registry to the list).
+- **Secrets stay on the host.** The form and the CLI only ever move
+  structural keys. Credential values are never logged or reported.
+- **Cold start does not storm.** After a restart the sidecar compares
+  against the live files instead of re-applying everything.
 
 ## Quickstart
 
-This repo is meant to be **forked** to your own GitHub account for your
-actual deployment. Because `groups/<name>.env` no longer carries secrets,
-the fork can be public or private — your choice. Real credentials never
-get committed.
+You need: your own Grafana Cloud stack with Fleet Management, a Fleet
+collector token (the `fleet-management:write` scope is only needed by
+`fleet_ctl.py --apply` and the Pages app), and a ktranslate deployment
+checkout the apply command can run against.
 
 ```bash
-# 1. Fork ktranslate-tools (GitHub UI). Clone the fork on your docker host.
-git clone git@github.com:<you>/ktranslate-tools.git
-cd ktranslate-tools
+# 1. Point the CLI at your control plane. The token is never printed.
+export FLEET_BASE=https://fleet-management-<your-region>.grafana.net
+export FLEET_INSTANCE_ID=<your-stack-instance-id>
+export FLEET_TOKEN=...        # or FLEET_TOKEN_FILE + FLEET_TOKEN_KEY
 
-# 2. Set up the local-only files (these stay on the host, never committed).
-cp .env.sample .env
-cp config.alloy.sample config.alloy
+# 2. Plan (dry run, works offline) then import your structural state.
+python fleet_ctl.py plan --groups-dir examples/groups --listeners examples/listeners.json
+python fleet_ctl.py import --groups-dir /path/to/your/groups --apply
 
-# 3. Edit .env with:
-#    - Grafana Cloud OTLP credentials (GC_OTLP_URL, GC_OTLP_ACCOUNT, GC_OTLP_KEY)
-#    - Per-group SNMP secrets (CISCO_SNMP_V3_AUTH_PASS, CISCO_SNMP_V3_PRIV_PASS,
-#      CISCO_TRAP_COMMUNITY, PALO_SNMP_V2_COMMUNITY, PALO_TRAP_COMMUNITY)
-#    - GIT_TOKEN (a fine-grained PAT for this fork, contents:read scope)
-vim .env
+# 3. On the ktranslate host: seed credentials and the Fleet token.
+#    /var/lib/ktrans-sidecar/local-secrets/<site>.env   (SNMP secrets only, 0600)
+#    /etc/ktrans-sidecar/fm.env                        (FM_TOKEN=..., 0600)
 
-# 4. Set up the per-group structural files. These DO get committed — they
-#    hold no secrets, just SNMP version / username / protocols / CIDRs /
-#    ports / polling intervals.
-cp groups/cisco.env.sample groups/cisco.env
-cp groups/palo.env.sample  groups/palo.env
-vim groups/cisco.env  groups/palo.env
+# 4. Install the sidecar. Start in render mode: it writes files, applies nothing.
+FLEET_BASE=$FLEET_BASE FLEET_INSTANCE_ID=$FLEET_INSTANCE_ID \
+  APPLY_BACKEND=render bash sidecar/install-host.sh
 
-# 5. Commit groups/. CI will render config/ and compose-groups.generated.yaml
-#    automatically on push.
-git add groups/cisco.env groups/palo.env
-git commit -m "Initial group configs"
-git push   # → triggers .github/workflows/render-configs.yaml
-
-# 6. After CI finishes, pull its rendered outputs back down to the host.
-git pull
-
-# 7. Bring up the stack.
-make up
-make logs
+# 5. When the rendered files look right, set your apply backend and restart.
+#    compose: APPLY_COMMAND=/path/to/your/apply-compose.sh
+#    k3s:     APPLY_BACKEND=k3s K3S_APPLY_SCRIPT=/path/to/your/apply-k3s.sh
+systemctl restart ktrans-sidecar.service
 ```
 
-On boot the sidecar will pull HEAD, see config/poller-*.yaml as "new" relative
-to nothing, and signal each poller to reload. From there it polls every
-`GIT_POLL_INTERVAL` seconds (default 60).
+Or run the sidecar in Docker with `docker compose -f sidecar/docker-compose.yaml up -d`
+after creating `sidecar/.env.fm` with `FM_TOKEN=...`.
 
-After this initial setup, all subsequent edits should land via push:
+Changing state later needs no host access:
 
 ```bash
-# Edit a value
-vim groups/cisco.env
-
-# Push
-git add groups/cisco.env && git commit -m "Bump cisco poll interval" && git push
-
-# Wait < 60s for the sidecar to pick it up
-make sync-status
+python fleet_ctl.py rescan hq --apply                 # rerun discovery for one site
+python fleet_ctl.py engine --ktranslate kentik/ktranslate:v2 --apply
 ```
 
-CI handles regenerating `config/` and `compose-groups.generated.yaml` between
-your push and the sidecar's next poll. You should never need to edit those
-files by hand.
+## Apply backends
 
-## Adding a new credential group
+| Backend | Behaviour |
+|---|---|
+| `render` (default) | Render group files and `listeners.json`, never apply. Use this first. |
+| `compose` | Run `APPLY_COMMAND` when rendered state changes. Bundling and testing a generic compose apply script is planned; bring your own for now. |
+| `k3s` | Run `K3S_APPLY_SCRIPT` (`bash <script>`) with `CHANGED_GROUPS`, `RESCAN_GROUPS`, `REMOVED_GROUPS`, and `LISTENER_CHANGED` in the environment. The verified example lives in the `network-o11y-demo` lab repo, see `examples/lab-k3s/README.md`. |
+
+`RELOAD_COMMAND` and `UPGRADE_COMMAND` are optional hooks for the engine
+`reload_nonce` and image changes. Point `GROUPS_DIR` and `LISTENERS_JSON`
+at your deployment checkout when your apply command reads them there.
+
+## Fleet Control page
+
+`pages/` holds the source for a Grafana Pages app that reads and writes the
+same pipelines through an Infinity `fleet-api` datasource. It is bound to
+one stack: set your Fleet host and instance id in `pages/src/fleetModel.ts`
+and `pages/pages.bindings.json` before publishing. Setup steps are in
+`pages/README.md`.
+
+## Tests
 
 ```bash
-cp groups/cisco.env.sample groups/fortinet.env
-# Edit: set GROUP=fortinet, fill creds, assign unique ports
-git add groups/fortinet.env && git commit -m "Add fortinet group" && git push
-
-# CI renders config/discovery-fortinet.yaml + poller-fortinet.yaml +
-# adds two services (ktranslate_snmp_fortinet + discover_fortinet) to
-# compose-groups.generated.yaml.
-
-# The sidecar will detect the new poller config but won't auto-start a
-# new service for it — bring it up explicitly:
-make up
-
-# Run initial discovery
-make discover GROUP=fortinet
+python -m unittest discover -s tests -v
 ```
 
-The "sidecar won't auto-start new pollers" behavior is intentional for the
-MVP — starting/stopping containers is a higher-stakes action than reloading
-their config. A future iteration will lift this.
+No network or cluster needed. One reconciler test loads a real deployment
+generator (`load_listeners`) when you point `KTRANS_GENERATE_K8S` at its
+`generate-k8s-telemetry.py`; it skips when the variable is unset.
 
-## What's NOT in this repo (yet)
+## Status
 
-- **Grafana dashboards** — the Business Forms panel that drives the
-  GitOps cycle from a point-and-click UI is being built on a follow-up
-  branch (`dashboards/initial`). Until then, edits are via direct git push.
-- **Group deletion via the sidecar** — removing a `groups/<name>.env` will
-  cause CI to drop the group from `compose-groups.generated.yaml`, but the
-  sidecar won't tear down the existing container. Manual `docker compose
-  down ktranslate_snmp_<name>` is needed.
-- **Pre-apply validation** — currently CI fails if the generator can't
-  render, but a malformed *output* (e.g. ktranslate would reject the YAML
-  at parse time) won't be caught until the poller reloads. Wiring in a
-  `ktranslate --validate` step on the action is on the roadmap.
-- **PR-review mode** — currently CI direct-pushes the rendered outputs to
-  the same branch. For teams that want a review gate before changes apply,
-  a future option will open a PR instead. Tracked as a TODO.
-
-## Origins
-
-The file layout (compose-base.yaml, the generator, the templates, the
-multi-group-per-credential-set pattern) originates from
-[KtransToGrafana](https://github.com/Mesverrum/KtransToGrafana)'s
-`multicontainer_example` branch — a learning example for the same shape
-without the GitOps + Grafana-form layer on top. This repo is the
-production-leaning evolution of that pattern.
+This branch is the Fleet Management rewrite. Production state, the verified
+k3s apply path, and the unpublished Pages draft still live in the
+`network-o11y-demo` lab repo until the lab is switched over to this code.
+The lab copy stays authoritative until then, so treat this branch as the
+generic version under construction, not a drop-in replacement yet.

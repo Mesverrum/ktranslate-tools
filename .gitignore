@@ -1,40 +1,35 @@
-# Local-only files. Secrets, host-specific state, runtime artifacts.
-
-# .env holds all SNMP credentials, the GitHub PAT, and Grafana Cloud
-# OTLP key. Never commit.
+# Secrets and host-local state. Never commit.
 .env
-
-# Alloy config — derived from .sample but may contain host-specific paths.
-config.alloy
-
-# Discovery runtime artifacts (state/devices-<group>.yaml is rewritten
-# by scripts/run-discovery.sh on every poll cycle).
-state/*.yaml
-!state/.gitkeep
+.env.fm
+fm.env
+local-secrets/
+state/
+sidecar/state/
+sidecar/local-secrets/
+sidecar/.env.fm
+*.env
+!examples/groups/*.env
 
 # Python
 __pycache__/
 *.py[cod]
-*.egg-info/
 .venv/
 venv/
 
-# OS / editor noise
+# Grafana Pages generated project files (come from `gcx pages drafts create`)
+pages/node_modules/
+pages/packages/
+pages/.gcx-page.json
+pages/.agents/
+pages/AGENTS.md
+pages/page.json
+pages/pnpm-lock.yaml
+node_modules/
+
 .DS_Store
 Thumbs.db
 desktop.ini
 *.swp
-*.swo
 *~
 .vscode/
 .idea/
-
-# Note on what's intentionally NOT in this list:
-#
-# - groups/*.env       structural per-group config; holds no secrets.
-#                      Tracked in git so the GitOps flow can render from it.
-# - config/*.yaml      CI-rendered output of generate-groups.sh.
-# - compose-groups.generated.yaml
-#                      CI-rendered. Both this and config/*.yaml are
-#                      machine-edits committed by github-actions[bot]
-#                      via .github/workflows/render-configs.yaml.
