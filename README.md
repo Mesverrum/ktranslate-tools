@@ -52,7 +52,27 @@ SNMP credentials (`SNMP_V2_COMMUNITY` or `SNMP_V3_*`) **never** go into Fleet.
 They live only on the ktranslate host in `/var/lib/ktrans-sidecar/local-secrets/<site>.env`
 (mode 0600), or behind an `aws_secret_name` reference.
 
-## Fresh-stack quickstart (Docker Compose + KtransToGrafana)
+## Guided setup (recommended)
+
+On your Linux collector host, clone `ktranslate-tools` and run the guided
+wizard. It checks prerequisites, clones `KtransToGrafana`, tests your Grafana
+Cloud tokens, seeds host secrets (`0600`), pushes your first site to Fleet,
+starts `ktrans-sidecar.service`, creates the `fleet-api` datasource, and pushes
+all 11 dashboards:
+
+```bash
+git clone https://github.com/Mesverrum/ktranslate-tools.git /opt/ktranslate-tools
+cd /opt/ktranslate-tools
+
+# Interactive terminal wizard:
+sudo python3 setup.py
+
+# Or local browser "Next -> Next -> Finish" UI (http://127.0.0.1:8080):
+sudo python3 setup.py --web
+# Pass --host 0.0.0.0 if opening from another machine on your LAN.
+```
+
+## Manual quickstart (Docker Compose + KtransToGrafana)
 
 Assumes a Linux host with Docker, Docker Compose v2, `yq`, `envsubst` (`gettext-base`),
 `python3`, and `PyYAML` (`python3-yaml`), and network reachability to your SNMP gear.
