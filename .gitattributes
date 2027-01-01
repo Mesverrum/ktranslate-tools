@@ -1,0 +1,3 @@
+# The sidecar and installer run on Linux hosts. CRLF breaks bash
+# (set: pipefail\r) and Python shebang lines. Force LF everywhere.
+* text=auto eol=lf
