@@ -1,13 +1,13 @@
 services:
   ktrans-sidecar:
-    build: ./sidecar
+    build: .
     container_name: ktrans-sidecar
     env_file: .env.fm
     environment:
       FLEET_BASE: ${FLEET_BASE:?set FLEET_BASE to your Fleet Management host}
       FLEET_INSTANCE_ID: ${FLEET_INSTANCE_ID:?set FLEET_INSTANCE_ID to your stack instance id}
       COLLECTOR_ID: ${COLLECTOR_ID:-ktrans-sidecar}
-      COLLECTOR_ATTRIBUTES: ${COLLECTOR_ATTRIBUTES:-{"role":"ktrans-sidecar"}}
+      COLLECTOR_ATTRIBUTES: '{"role":"ktrans-sidecar"}'
       POLL_SECONDS: ${POLL_SECONDS:-30}
       APPLY_BACKEND: ${APPLY_BACKEND:-render}
       STATE_DIR: /state

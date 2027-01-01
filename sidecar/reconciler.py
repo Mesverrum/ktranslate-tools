@@ -106,8 +106,8 @@ def _reserved_ports(env_name, default):
     return {int(p) for p in raw.split(",") if p.strip()}
 
 
-RESERVED_TCP = _reserved_ports("RESERVED_TCP_PORTS", {4317, 4318, 12345, 9100})
-RESERVED_UDP = _reserved_ports("RESERVED_UDP_PORTS", {11620, 1515, 2055, 6344})
+RESERVED_TCP = _reserved_ports("RESERVED_TCP_PORTS", {4317, 4318, 12345, 12346, 9100})
+RESERVED_UDP = _reserved_ports("RESERVED_UDP_PORTS", set())
 
 
 def log(event, **fields):
@@ -286,7 +286,7 @@ def port_conflicts(site_ports, listeners):
     def claim(proto, port, owner):
         reserved = RESERVED_TCP if proto == "tcp" else RESERVED_UDP
         if port in reserved:
-            conflicts.append(f"{owner} {proto}/{port} is reserved for a static lab service")
+            conflicts.append(f"{owner} {proto}/{port} is reserved for a static host service")
             return
         prev = owners.get((proto, port))
         if prev:
