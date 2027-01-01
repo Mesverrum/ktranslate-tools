@@ -1,19 +1,35 @@
+# Secrets and host-local state. Never commit.
+.env
+.env.fm
+fm.env
+local-secrets/
+state/
+sidecar/state/
+sidecar/local-secrets/
+sidecar/.env.fm
+*.env
+!examples/groups/*.env
+
 # Python
 __pycache__/
 *.py[cod]
-*.egg-info/
 .venv/
 venv/
 
-# Editor / OS noise
+# Grafana Pages generated project files (come from `gcx pages drafts create`)
+pages/node_modules/
+pages/packages/
+pages/.gcx-page.json
+pages/.agents/
+pages/AGENTS.md
+pages/page.json
+pages/pnpm-lock.yaml
+node_modules/
+
 .DS_Store
 Thumbs.db
 desktop.ini
 *.swp
-*.swo
 *~
 .vscode/
 .idea/
-
-# Local Docker artifacts
-*.local.yaml

@@ -1,0 +1,16 @@
+[Unit]
+Description=ktrans-sidecar (Grafana Fleet Management reconciler for ktranslate)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/ktrans-sidecar/sidecar.env
+EnvironmentFile=-/etc/ktrans-sidecar/fm.env
+WorkingDirectory=/var/lib/ktrans-sidecar/state
+ExecStart=/usr/bin/python3 __SIDECAR_DIR__/reconciler.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
